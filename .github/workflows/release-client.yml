@@ -1,0 +1,77 @@
+name: Release client
+
+# Publishes packages/quiet_analytics to pub.dev with automated publishing (OIDC).
+# The tag must match the pub.dev tag pattern `quiet_analytics-v{{version}}`.
+on:
+  push:
+    tags: ['quiet_analytics-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-client-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+    defaults:
+      run:
+        working-directory: packages/quiet_analytics
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history and branches for the ancestor check
+          persist-credentials: false
+      - id: version
+        run: |
+          version="${GITHUB_REF_NAME#quiet_analytics-v}"
+          actual="$(sed -n 's/^version: *//p' pubspec.yaml)"
+          if [ "$version" != "$actual" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match pubspec.yaml version $actual"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::Tag $GITHUB_REF_NAME does not point at a commit on master"
+            exit 1
+          fi
+          # Already on pub.dev (e.g. published by hand, or a re-run): succeed without publishing.
+          status="$(curl -s -o /dev/null -w '%{http_code}' "https://pub.dev/api/packages/quiet_analytics/versions/$version")"
+          case "$status" in
+            200)
+              echo "::notice::quiet_analytics $version is already on pub.dev; nothing to publish."
+              echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::pub.dev returned HTTP $status"; exit 1 ;;
+          esac
+
+  test:
+    name: Test
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/quiet_analytics
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      - run: dart pub get
+      - run: dart analyze --fatal-infos
+      - run: dart test
+
+  publish:
+    needs: [check, test]
+    permissions:
+      id-token: write # OIDC token for pub.dev
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+    with:
+      working-directory: packages/quiet_analytics
+      use-flutter: false
+      environment: release

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "appVersion": "1.4.0",
+  "events": [
+    { "name": "note_created", "hour": "2026-11-29T20", "props": { "kind": "audio" } },
+    { "name": "session_length", "hour": "2026-11-29T20", "props": { "seconds": 75 } },
+    { "name": "paywall_shown", "hour": "2026-11-29T19", "props": { "trial": true } }
+  ]
+}
