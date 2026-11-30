@@ -24,4 +24,5 @@ export {
 } from './ingest.js';
 export { createMemoryStorage, type MemoryStorage } from './memory.js';
 export { type MemoryRateLimiterOptions, memoryRateLimiter } from './rate-limit.js';
+export { type ShownRow, type SmallCellOptions, suppressSmallCells } from './small-cells.js';
 export type * from './types.js';
