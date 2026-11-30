@@ -1,0 +1,67 @@
+{
+  "name": "quiet-analytics",
+  "version": "0.1.0",
+  "description": "Privacy-first analytics ingest designed to avoid personal data: aggregate counters, no device or user IDs, no stored IPs.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mahdi-rafiei/quiet-analytics.git",
+    "directory": "packages/server"
+  },
+  "homepage": "https://github.com/mahdi-rafiei/quiet-analytics#readme",
+  "bugs": "https://github.com/mahdi-rafiei/quiet-analytics/issues",
+  "keywords": [
+    "analytics",
+    "privacy",
+    "gdpr",
+    "app-check",
+    "mongodb",
+    "bun"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./mongodb": {
+      "types": "./dist/mongodb/index.d.ts",
+      "default": "./dist/mongodb/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "test:bun": "bun test",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "jose": "^6.2.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "^22.10.0",
+    "ajv": "^8.17.1",
+    "mongodb": "^6.20.0",
+    "mongodb-memory-server": "^10.3.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
