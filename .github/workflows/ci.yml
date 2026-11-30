@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master, develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# One workflow with path-gated jobs instead of two workflows with `on.paths`.
+# A workflow skipped by `on.paths` never reports its checks, so a required
+# check stays "Pending" and blocks the PR. A job skipped by `if:` reports
+# "Success". Branch protection should require only the `CI result` job below:
+# it always runs and fails when any package job failed or was cancelled.
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read # dorny/paths-filter lists PR files via the API
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      client: ${{ steps.filter.outputs.client }}
+    steps:
+      # Keeps credentials: on push, paths-filter fetches the previous commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          # On push, compare with the branch's previous commit, not the default
+          # branch. Pull requests always use the PR's own file list.
+          base: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          filters: |
+            server:
+              - 'packages/server/**'
+              - 'protocol/**'
+              - '.github/workflows/ci.yml'
+            client:
+              - 'packages/quiet_analytics/**'
+              - 'protocol/**'
+              - '.github/workflows/ci.yml'
+
+  server:
+    name: Server (Node ${{ matrix.node }})
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26] # LTS lines allowed by engines ">=22"
+    defaults:
+      run:
+        working-directory: packages/server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: packages/server/package-lock.json
+      # MongoDB binary that mongodb-memory-server downloads for the tests.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mongodb-binaries
+          key: mongodb-binaries-${{ runner.os }}-${{ hashFiles('packages/server/package-lock.json') }}
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm pack --dry-run
+
+  client:
+    name: Dart client (SDK ${{ matrix.sdk }})
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['3.8.0', stable] # lower bound of `sdk: ^3.8.0`, and latest
+    defaults:
+      run:
+        working-directory: packages/quiet_analytics
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        with:
+          sdk: ${{ matrix.sdk }}
+      - run: dart pub get
+      # Formatter output can change between SDK releases; check it once.
+      - if: matrix.sdk == 'stable'
+        run: dart format --output=none --set-exit-if-changed .
+      - run: dart analyze --fatal-infos
+      - run: dart test
+        env:
+          TZ: America/New_York # so a missing UTC conversion fails here too
+      - if: matrix.sdk == 'stable'
+        run: dart pub publish --dry-run
+
+  result:
+    name: CI result
+    if: always()
+    needs: [changes, server, client]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
