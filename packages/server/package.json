@@ -56,12 +56,12 @@
     "jose": "^6.2.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
-    "@types/node": "^22.10.0",
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "^26.6.11",
     "ajv": "^8.17.1",
-    "mongodb": "^6.20.0",
-    "mongodb-memory-server": "^10.3.0",
-    "typescript": "^5.9.3",
+    "mongodb": "^7.10.0",
+    "mongodb-memory-server": "^11.4.0",
+    "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
 }
