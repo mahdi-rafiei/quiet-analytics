@@ -11,8 +11,9 @@ client [`quiet_analytics`](../quiet_analytics).
   Hono and Node 22+ (plus an adapter for `node:http` and Express).
 - A per-app event allowlist with schema checks on the server.
 - Optional, replaceable guards: Firebase App Check and rate limiting.
-- Optional approximate daily uniques, from a random daily salt that exists only
-  in process memory and is forgotten at UTC midnight.
+- Optional approximate daily uniques, from a random daily salt that by default
+  exists only in process memory and is forgotten at UTC midnight. Several
+  instances can [share it through the storage](#salt-in-storage) instead.
 - A database-agnostic core with a ready MongoDB adapter, and read-only helpers
   for admin dashboards.
 
@@ -107,7 +108,7 @@ is a `500`, which the client retries.
 | `appCheckHeader` | `x-firebase-appcheck` | |
 | `trustProxyHeader` | none | e.g. `x-forwarded-for`, `cf-connecting-ip`. Only behind your own proxy. A port on the entry (`203.0.113.7:40001`, `[2001:db8::1]:443`) is dropped; an entry that isn't an IP address gives no IP. |
 | `proxyHops` | `1` | Trusted proxies appending to a list header; read from the right. A header with fewer entries gives no IP. |
-| `dailyUniques` | off | `true`, or `{ perEvent: true }` to also count per event. |
+| `dailyUniques` | off | `true`, or an object: `perEvent: true` also counts per event; `salt: 'storage'` shares the day's salt between instances (default `'memory'`), see [Salt in storage](#salt-in-storage). |
 | `logger`, `onError` | `console` | Nothing logged ever holds an IP or a token. |
 
 The client may send `appVersion` (`MAJOR.MINOR.PATCH`). It is stored only
@@ -203,6 +204,9 @@ for the rate-limit key and the unique hash, and dropped.
 
 ### Daily uniques
 
+This describes the default, `salt: 'memory'`. What changes with
+`salt: 'storage'` is in [Salt in storage](#salt-in-storage).
+
 - **Salt.** Each handler makes one random salt per UTC day and keeps it in
   process memory only. It is never written anywhere: not to the database, a
   file or a log. When the day ends it is forgotten, even without traffic, and
@@ -215,15 +219,17 @@ for the rate-limit key and the unique hash, and dropped.
   days. (The oplog still ties each hash to its request's events and write
   time; see [Database logs and backups](#database-logs-and-backups).) While
   the day lasts, whoever can read both the process memory and
-  the hashes could; see [Access](#access). There is deliberately no shared
-  salt store: a salt kept in a database outlives its day in the replica
+  the hashes could; see [Access](#access). This is why memory is the
+  default: a salt kept in a database can outlive its day in the replica
   set's oplog, in change streams and in backups.
 - **Several instances.** Each instance has its own salt, so a visitor whose
   requests reach *k* instances in a day counts up to *k* times. A restart
   makes a new salt too, so a visitor seen both before and after it counts
   twice that day. With one instance, or a load balancer that keeps a client
   on one instance (affinity by client IP), a visitor counts once a day
-  between restarts. The guarantee above holds for every instance alike.
+  between restarts. The guarantee above holds for every instance alike. If
+  you need one count across instances and restarts, see
+  [Salt in storage](#salt-in-storage).
 - **Hashes.** Each scope (`$all`, and each event with `perEvent`) hashes
   separately, so the hashes of one visitor can't be matched by value. They
   can still be grouped by when they were written: the records of one request
@@ -250,6 +256,100 @@ for the rate-limit key and the unique hash, and dropped.
   rate-limit key). App Check makes this harder but not impossible. Treat
   daily uniques as a trend, not as a figure an attacker can't move.
 
+### Salt in storage
+
+With several instances, workers or frequent deploys, the default counts one
+visitor many times. `salt: 'storage'` keeps the day's salt in the storage, so
+every instance hashes a visitor alike and a restart changes nothing:
+
+```ts
+const storage = createMongoStorage({
+  db,
+  collections: {
+    counters: 'analytics_counters',
+    uniques: 'analytics_uniques',
+    salts: 'analytics_salts',
+  },
+});
+await storage.ensureIndexes(); // also creates the TTL index that deletes the salts
+
+const ingest = createIngestHandler({
+  // ...
+  storage,
+  dailyUniques: { salt: 'storage' },
+});
+```
+
+The first instance that needs a day's salt creates it, and all others get that
+one. It is still random, and there is still one per UTC day. It is deleted when
+the day ends: by the TTL index, usually within a minute or so, and by the
+purge when an instance counts its first visitor of a new day. If the salt can't
+be read, or takes more than 5 seconds, the events still count, the error goes
+to `onError`, and the next request tries again.
+
+**What you give up.** The guarantee above no longer holds by itself:
+
+- **During the day**, whoever can read the database has the salt and the
+  hashes together, and can brute-force the hashes back to client addresses.
+  With the default they would also need the memory of the running process.
+- **After the day**, deleting the salt deletes only the live document. The
+  replication log (the oplog in MongoDB) keeps the insert until it rolls over,
+  whoever consumed a change stream may have kept it, and a backup taken during
+  the day keeps it as long as the backup exists. Anyone with such a copy and
+  that day's hashes can still reverse them, and with the oplog tie them to
+  their requests' events.
+- **In the database's own logs.** The write that creates the salt carries it in
+  plain text. If that write is slow, the `mongod` log records it (by default
+  every operation over 100 ms), and with the profiler on `system.profile` can
+  too. Both can keep it long after the day.
+
+So the promise becomes "that day's hashes can't be reversed once every copy of
+the salt is gone", and you have to make it true:
+
+- Keep **both** the salts and the uniques collection out of every backup. A
+  dump can leave out collections (`mongodump --excludeCollection`, but not a
+  full dump with `--oplog`). Snapshots and continuous backups usually cover the
+  whole cluster; then move these two collections, and only these, to a cluster
+  that isn't backed up (see below), or accept that the backups hold the salt
+  for as long as you keep them. Losing either collection costs at most one
+  day's accuracy; the counters are permanent, so leave them where they are
+  backed up.
+- Keep the oplog window short, and follow the rest of
+  [Database logs and backups](#database-logs-and-backups).
+- Keep the `mongod` log only briefly and restrict who can read it, or turn on
+  log redaction (`security.redactClientLogData`, MongoDB Enterprise). Leave the
+  profiler off on this database: redaction doesn't cover `system.profile`.
+- Let only the ingest service read the salts collection (see
+  [Access](#access)).
+- Say in your privacy policy what you do, not what the default does.
+
+`db` needs only a `collection(name)` method, so a small object can send the two
+collections to another cluster and leave the counters where they are:
+
+```ts
+const storage = createMongoStorage({
+  db: {
+    collection: (name: string) =>
+      (name === 'analytics_counters' ? mainDb : notBackedUpDb).collection(name),
+  },
+  collections: {
+    counters: 'analytics_counters',
+    uniques: 'analytics_uniques',
+    salts: 'analytics_salts',
+  },
+});
+```
+
+If you can't do that, stay with the default and read daily uniques as a
+trend, or send each client to one instance.
+
+Keep the clocks in sync. An instance whose clock runs ahead starts the new day
+early, and its purge deletes the hashes and the salt of the day that the others
+are still in. A visitor seen again in that window then counts twice, on every
+instance, because the hash is gone. (The hashes go with the default salt too.)
+The others keep the salt they have cached, but one that starts in that window
+makes another, so its visitors count again as well.
+
 ### Database logs and backups
 
 The documents carry no write time, but MongoDB's oplog does. Each write of a
@@ -268,7 +368,9 @@ their shared write time even though their values differ. This log holds no
 IP address and no ID that lasts beyond the day. Once the day's salt is
 forgotten its hashes can't be reversed; during the day, someone who also has
 the salt could brute-force a hash back to an address and tie that address to
-its request's events.
+its request's events. With `salt: 'storage'` the salt itself is in this log and
+in these backups, so that stays possible until they are gone too: see
+[Salt in storage](#salt-in-storage).
 
 To keep this short-lived:
 
@@ -279,7 +381,9 @@ To keep this short-lived:
 - Give no application or admin user read access to the `local` database,
   and allow change streams only where needed (see [Access](#access)).
 - With slow-operation logging or the profiler on, the database log and
-  `system.profile` can also hold the written keys.
+  `system.profile` can also hold the written keys and, with
+  `salt: 'storage'`, the day's salt in plain text. Keep the log only briefly or
+  redacted, and the profiler off.
 
 ## Storage
 
@@ -289,9 +393,14 @@ The core knows only this interface; each database gets its own entry point.
 interface StorageAdapter {
   increment(counters: CounterIncrement[]): Promise<void>;
   recordUniques?(records: UniqueRecord[]): Promise<UniqueRecord[]>; // returns the new ones
-  purgeUniquesBefore?(day: string): Promise<void>;
+  purgeUniquesBefore?(day: string): Promise<void>; // the salts of earlier days too
+  dailySalt?(day: string, candidate: string): Promise<string>; // for salt: 'storage'
 }
 ```
+
+`dailySalt` stores `candidate` if the day has no salt yet and returns the
+stored one. It must be atomic, so parallel instances all get the same salt, and
+the storage must delete the salt when its day ends.
 
 `createMemoryStorage()` keeps everything in memory, for tests. Both built-in
 adapters also implement `AnalyticsReader` (see [Reading](#reading-for-admin-apis));
@@ -311,41 +420,47 @@ const storage = createMongoStorage({
   collections: {
     counters: 'analytics_counters', // required
     uniques: 'analytics_uniques',   // required when dailyUniques is on
+    // salts: 'analytics_salts',    // only for dailyUniques: { salt: 'storage' }
   },
 });
 await storage.ensureIndexes(); // idempotent
 ```
 
 Collection names have no defaults: a missing or empty one throws at startup,
-and so does `dailyUniques: true` without `collections.uniques`.
+and so does `dailyUniques: true` without `collections.uniques`, or
+`salt: 'storage'` without `collections.salts`. `salts` needs `uniques` and a
+name of its own.
 
 | Collection | Document | Index |
 | --- | --- | --- |
 | counters | `{ _id, day, hour?, event, props, appVersion?, count }` | `{ day: 1, event: 1 }` |
 | uniques | `{ _id: "day:scope:hash", day, expireAt }` | TTL on `expireAt` |
+| salts | `{ _id: day, salt, expireAt }` | TTL on `expireAt` |
 
 `expireAt` is the end of the document's UTC day. MongoDB 4.2 or later is
 required.
 
 ### Access
 
-Only the ingest service needs the uniques collection. Give a dashboard or
-admin database user access to the counters collection only, which takes a
-custom role: the built-in `read` role covers every collection in its
-database, the uniques collection included, and allows `find` and change
-streams on all of them. A change stream on the counters shows every
+Only the ingest service needs the uniques and salts collections. Give a
+dashboard or admin database user access to the counters collection only, which
+takes a custom role: the built-in `read` role covers every collection in its
+database, the uniques and salts collections included, and allows `find` and
+change streams on all of them. A change stream on the counters shows every
 request's counter writes as they happen (see
 [Database logs and backups](#database-logs-and-backups)). Grant only the
-`find` action on the counters collection, or keep the uniques collection in
+`find` action on the counters collection, or keep the other collections in
 another database the dashboard user has no role on.
 
 Today's unique hashes can be brute-forced back to client addresses (IPv4,
 or the IPv6 prefix) by anyone who has both the hashes and today's salt:
-IPv4 has 2^32 values and app user agents carry little entropy. The salt is
-only in the ingest process's memory, so that takes access to the running
-process. The hashes are also in the oplog and in backups, next to the write
-time and events of their request; once the salt is forgotten they can't be
-reversed there either.
+IPv4 has 2^32 values and app user agents carry little entropy. By default the
+salt is only in the ingest process's memory, so that takes access to the
+running process; with [`salt: 'storage'`](#salt-in-storage), read access to the
+database is enough. The hashes are also in the oplog and in backups, next to
+the write time and events of their request; once the salt is forgotten they
+can't be reversed there either (with `salt: 'storage'`: once no log or backup
+holds the salt).
 
 The rate-limit keys work the same way under `rateLimitSecret`. The default,
 `memoryRateLimiter` with a random secret per process, keeps both in memory.

@@ -1,6 +1,7 @@
 /**
  * MongoDB storage for quiet-analytics: counters, daily uniques, and the
- * read helpers for admin APIs. The daily salt is never stored here.
+ * read helpers for admin APIs. The daily salt is stored here only with
+ * `collections.salts` set and `dailyUniques: { salt: 'storage' }`.
  *
  * Works on the app's existing connection: a driver `Db`, or
  * `mongoose.connection.db`. This entry point imports nothing from the
@@ -17,6 +18,8 @@ type Doc = Record<string, unknown>;
 interface MongoCollection {
   bulkWrite(operations: Doc[], options?: Doc): Promise<unknown>;
   deleteMany(filter: Doc): Promise<unknown>;
+  updateOne(filter: Doc, update: Doc, options?: Doc): Promise<unknown>;
+  findOne(filter: Doc, options?: Doc): Promise<Doc | null>;
   createIndex(spec: Doc, options?: Doc): Promise<unknown>;
   aggregate(pipeline: Doc[]): { toArray(): Promise<Doc[]> };
 }
@@ -32,6 +35,13 @@ export interface MongoCollections {
   counters: string;
   /** Daily unique hashes. Required when `dailyUniques` is on. */
   uniques?: string;
+  /**
+   * The current day's shared salt. Required for `dailyUniques: { salt:
+   * 'storage' }`; needs `uniques`, and a name of its own so that access and
+   * backups can be set for it alone. Keep it out of backups: see "Salt in
+   * storage" in the README.
+   */
+  salts?: string;
 }
 
 export interface MongoStorageOptions {
@@ -81,6 +91,13 @@ export function createMongoStorage(options: MongoStorageOptions): MongoStorage {
   const countersName = requireName(names.counters, 'counters');
   const uniquesName =
     names.uniques === undefined ? undefined : requireName(names.uniques, 'uniques');
+  const saltsName = names.salts === undefined ? undefined : requireName(names.salts, 'salts');
+  if (saltsName && !uniquesName) {
+    throw new TypeError('quiet-analytics/mongodb: collections.salts needs collections.uniques');
+  }
+  if (saltsName && (saltsName === countersName || saltsName === uniquesName)) {
+    throw new TypeError('quiet-analytics/mongodb: collections.salts needs a name of its own');
+  }
   const collection = (name: string) => (): MongoCollection => db.collection(name);
   const counters = collection(countersName);
 
@@ -106,19 +123,23 @@ export function createMongoStorage(options: MongoStorageOptions): MongoStorage {
 
     async ensureIndexes() {
       await counters().createIndex({ day: 1, event: 1 });
-      if (uniquesName) {
+      for (const name of [uniquesName, saltsName]) {
         // Documents carry their own expiry time, so these options never change.
-        await db.collection(uniquesName).createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 });
+        if (name) await db.collection(name).createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 });
       }
     },
 
     ...counterReader(counters),
-    ...(uniquesName ? uniqueStorage(collection(uniquesName)) : {}),
+    ...(uniquesName
+      ? uniqueStorage(collection(uniquesName), saltsName ? collection(saltsName) : undefined)
+      : {}),
+    ...(saltsName ? saltStorage(collection(saltsName)) : {}),
   };
 }
 
 function uniqueStorage(
   uniques: () => MongoCollection,
+  salts: (() => MongoCollection) | undefined,
 ): Required<Pick<StorageAdapter, 'recordUniques' | 'purgeUniquesBefore'>> {
   return {
     async recordUniques(records: UniqueRecord[]) {
@@ -142,7 +163,32 @@ function uniqueStorage(
 
     async purgeUniquesBefore(day: Day) {
       // Through the TTL index: a record of an earlier day expires by `day`'s start.
-      await uniques().deleteMany({ expireAt: { $lte: startOfDay(day) } });
+      const ended = { expireAt: { $lte: startOfDay(day) } };
+      // The salts go with them, not only through the TTL index: that one runs
+      // once a minute at best, and only if ensureIndexes was called.
+      await Promise.all([uniques().deleteMany(ended), salts?.().deleteMany(ended)]);
+    },
+  };
+}
+
+function saltStorage(salts: () => MongoCollection): Required<Pick<StorageAdapter, 'dailySalt'>> {
+  return {
+    async dailySalt(day, candidate) {
+      try {
+        // `$setOnInsert` never replaces the salt another instance stored first.
+        await salts().updateOne(
+          { _id: day },
+          { $setOnInsert: { salt: candidate, expireAt: endOfDay(day) } },
+          { upsert: true },
+        );
+      } catch (error) {
+        // Another instance won the insert race: its salt is read below.
+        if ((error as { code?: unknown } | undefined)?.code !== DUPLICATE_KEY) throw error;
+      }
+      // From the primary, whatever the app's default: a secondary may not have it yet.
+      const doc = await salts().findOne({ _id: day }, { readPreference: 'primary' });
+      if (!doc) throw new Error(`quiet-analytics/mongodb: the salt of ${day} was deleted`);
+      return doc.salt as string; // checked by the ingest handler
     },
   };
 }
