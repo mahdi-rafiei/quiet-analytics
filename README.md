@@ -27,22 +27,30 @@ The server core depends on no database. Storage is a small `StorageAdapter` inte
 
 ## Contributing
 
-This repository uses git-flow branching (`master`, `develop`, `feature/*`, `release/*`, `hotfix/*`) and semantic commit messages (`type(scope): subject`).
+This repository uses git-flow branching (`master`, `staging`, `develop`, `feature/*`, `release/*`, `hotfix/*`) and semantic commit messages (`type(scope): subject`).
 
 ## Releasing
 
-The two packages are versioned and released independently. Pushing a tag publishes one package:
+The two packages are versioned and released independently. Pushing a tag publishes one package, and a push to `staging` publishes a staging version of the server:
 
-| Tag | Publishes | Workflow |
+| Push | Publishes | Workflow |
 | --- | --- | --- |
 | `quiet-analytics-v1.2.3` | `quiet-analytics` to npm | [`release-server.yml`](.github/workflows/release-server.yml) |
+| branch `staging` | `quiet-analytics` to npm as `1.2.3-staging.<run number>`, dist-tag `staging` | [`release-server.yml`](.github/workflows/release-server.yml) |
 | `quiet_analytics-v1.2.3` | `quiet_analytics` to pub.dev | [`release-client.yml`](.github/workflows/release-client.yml) |
 
-Each workflow fails if the tag does not match the version in `package.json` or `pubspec.yaml`, or if the tagged commit is not on `master`. It succeeds without publishing if that version is already on the registry, so re-running a release is safe. Otherwise it runs the package's checks and then waits for approval in the `release` environment before it publishes. npm pre-releases (`1.2.3-beta.1`) are published under the `next` dist-tag.
+Each tag workflow fails if the tag does not match the version in `package.json` or `pubspec.yaml`, or if the tagged commit is not on `master`. It succeeds without publishing if that version is already on the registry, so re-running a release is safe. Otherwise it runs the package's checks and then waits for approval in the `release` environment before it publishes. npm pre-releases (`1.2.3-beta.1`) are published under the `next` dist-tag. The server workflow then creates the GitHub release with the version's section of `CHANGELOG.md`.
+
+### Staging
+
+Merge `develop` or a release branch into `staging` through a pull request, and approve the `release` deployment in the workflow run. The workflow adds `-staging.<run number>` to the version in `package.json` for the build only, and creates a GitHub pre-release with the tag `staging/quiet-analytics-v<version>`. It runs only when `packages/server` or the workflow changed. Install an exact version (`npm install quiet-analytics@1.2.3-staging.4`) or the newest one (`npm install quiet-analytics@staging`). The Dart client has no staging version.
+
+### Release
 
 1. Start `release/<version>` from `develop`.
 2. Bump the version in `packages/server/package.json` (and its lockfile, with `npm version <version> --no-git-tag-version`) and/or `packages/quiet_analytics/pubspec.yaml`, and update the package's `CHANGELOG.md`.
-3. Merge the release branch into `master` through a pull request, tag the merge commit, and push the tag:
+3. Merge the release branch into `staging` through a pull request, and test the staging version.
+4. Merge the release branch into `master` through a pull request, tag the merge commit, and push the tag:
 
    ```sh
    git tag quiet-analytics-v1.2.3   # server
@@ -50,19 +58,19 @@ Each workflow fails if the tag does not match the version in `package.json` or `
    git push origin quiet-analytics-v1.2.3   # or quiet_analytics-v1.2.3
    ```
 
-4. Approve the pending `release` deployment in the workflow run.
-5. Merge `master` back into `develop` through a pull request.
+5. Approve the pending `release` deployment in the workflow run.
+6. Merge the release branch into `develop` through a pull request.
 
 Hotfixes follow the same steps from a `hotfix/<version>` branch cut from `master`.
 
-CI runs on pull requests and on pushes to `master` and `develop`. Package jobs run only when their package, `protocol/` or the CI workflow changed. Make **CI result** the required status check: it always reports, even when the package jobs are skipped.
+CI runs on pull requests and on pushes to `master`, `staging` and `develop`. Package jobs run only when their package, `protocol/` or the CI workflow changed. Make **CI result** the required status check: it always reports, even when the package jobs are skipped.
 
 ### One-time setup
 
 In the GitHub repository settings:
 
-- Make `master` the default branch, and protect `master` and `develop` with **CI result** as a required status check.
-- Create an environment named `release` with yourself as the required reviewer. Under deployment branches and tags, allow only the tags `quiet-analytics-v*` and `quiet_analytics-v*`.
+- Make `master` the default branch, and protect `master`, `staging` and `develop` with **CI result** as a required status check.
+- Create an environment named `release` with yourself as the required reviewer. Under deployment branches and tags, allow only the branch `staging` and the tags `quiet-analytics-v*` and `quiet_analytics-v*`.
 - Add a tag ruleset for `quiet-analytics-v*` and `quiet_analytics-v*` that restricts creations, updates and deletions, with **Repository admin** as the only bypass.
 
 The registries only allow automated publishing for packages that already exist, so publish the first version of each package by hand:
