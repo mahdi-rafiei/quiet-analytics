@@ -36,6 +36,23 @@ describe('createIngestHandler: setup', () => {
     const storage: StorageAdapter = { increment: async () => {} };
     expect(() => setup({ storage, dailyUniques: true })).toThrow(/dailyUniques/);
   });
+
+  it('fails at startup when the salt is asked from a storage without dailySalt', () => {
+    const storage: StorageAdapter = {
+      increment: async () => {},
+      recordUniques: async (records) => records,
+      purgeUniquesBefore: async () => {},
+    };
+    expect(() => setup({ storage, dailyUniques: { salt: 'storage' } })).toThrow(/dailySalt/);
+    for (const dailyUniques of [true, {}, { salt: 'memory' as const }]) {
+      expect(() => setup({ storage, dailyUniques })).not.toThrow();
+    }
+  });
+
+  it('rejects an unknown salt place instead of falling back to memory', () => {
+    // biome-ignore lint/suspicious/noExplicitAny: invalid on purpose
+    expect(() => setup({ dailyUniques: { salt: 'database' as any } })).toThrow(/salt must be/);
+  });
 });
 
 describe('createIngestHandler: requests', () => {
@@ -297,7 +314,7 @@ describe('createIngestHandler: rate limit and IP', () => {
 });
 
 describe('createIngestHandler: daily uniques', () => {
-  const ua = { 'user-agent': 'MindDrops/1.4.0' };
+  const ua = { 'user-agent': 'ExampleApp/1.4.0' };
 
   it('counts each visitor once per day', async () => {
     const { ingest, storage } = setup({ dailyUniques: true });
@@ -472,5 +489,66 @@ describe('createIngestHandler: daily uniques', () => {
       { day: '2026-11-29', count: 1 },
       { day: '2026-11-30', count: 1 },
     ]);
+  });
+});
+
+describe('createIngestHandler: salt in storage', () => {
+  const ua = { 'user-agent': 'ExampleApp/1.4.0' };
+  const dailyUniques = { salt: 'storage' as const };
+  const day = { from: '2026-11-29', to: '2026-11-29' };
+
+  it('counts a visitor once across instances and restarts', async () => {
+    const { ingest, storage } = setup({ dailyUniques });
+    const other = setup({ storage, dailyUniques });
+    await Promise.all([
+      ingest(post(batch(open), ua), { ip: '1.1.1.1' }),
+      other.ingest(post(batch(open), ua), { ip: '1.1.1.1' }),
+    ]);
+    const restarted = setup({ storage, dailyUniques });
+    await restarted.ingest(post(batch(open), ua), { ip: '1.1.1.1' });
+    await restarted.ingest(post(batch(open), ua), { ip: '2.2.2.2' });
+    expect(await storage.dailyUniques(day)).toEqual([{ day: '2026-11-29', count: 2 }]);
+  });
+
+  it('never asks for a stored salt by default', async () => {
+    for (const dailyUniques of [true, {}, { perEvent: true }, { salt: 'memory' as const }]) {
+      const { ingest, storage } = setup();
+      const dailySalt = vi.spyOn(storage, 'dailySalt');
+      const first = setup({ storage, dailyUniques });
+      await first.ingest(post(batch(open), ua), { ip: '1.1.1.1' });
+      await setup({ storage, dailyUniques }).ingest(post(batch(open), ua), { ip: '1.1.1.1' });
+      await ingest(post(batch(open), ua), { ip: '1.1.1.1' });
+      expect(dailySalt).not.toHaveBeenCalled();
+      // Each instance has a salt of its own.
+      expect(await storage.dailyUniques(day)).toEqual([{ day: '2026-11-29', count: 2 }]);
+    }
+  });
+
+  it('takes a new salt and purges the old one when a new day starts', async () => {
+    let now = NOW;
+    const { ingest, storage } = setup({ dailyUniques, now: () => now });
+    await ingest(post(batch(open), ua), { ip: '1.1.1.1' });
+    const old = await storage.dailySalt('2026-11-29', 'unused');
+    now = new Date('2026-11-30T00:10:00Z');
+    await ingest(post(batch({ name: 'app_open', hour: '2026-11-30T00' }), ua), { ip: '1.1.1.1' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await storage.dailySalt('2026-11-30', 'unused')).not.toBe(old);
+    expect(await storage.dailySalt('2026-11-29', 'purged')).toBe('purged');
+    expect(await storage.dailyUniques({ from: '2026-11-29', to: '2026-11-30' })).toEqual([
+      { day: '2026-11-29', count: 1 },
+      { day: '2026-11-30', count: 1 },
+    ]);
+  });
+
+  it('answers 202 while the salt fails, and counts visitors once it is back', async () => {
+    const { storage } = setup();
+    vi.spyOn(storage, 'dailySalt').mockRejectedValueOnce(new Error('down'));
+    const { ingest, logger } = setup({ storage, dailyUniques });
+    expect((await ingest(post(batch(open), ua), { ip: '1.1.1.1' })).status).toBe(202);
+    expect(logger.errors).toHaveLength(1);
+    expect(storage.uniques.size).toBe(0);
+    expect((await ingest(post(batch(open), ua), { ip: '1.1.1.1' })).status).toBe(202);
+    expect(await storage.counts(day)).toEqual([{ count: 2 }]);
+    expect(await storage.dailyUniques(day)).toEqual([{ day: '2026-11-29', count: 1 }]);
   });
 });

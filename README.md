@@ -17,7 +17,7 @@ Privacy-first, anonymous product analytics for mobile apps.
 1. The app calls `track('note_created', {'kind': 'audio'})`. Only event names on the app's allowlist leave the device.
 2. Events are batched in memory, stamped with the UTC hour only, and sent with a Firebase App Check token.
 3. The ingest route checks the token and the rate limit, then validates every event against the app's schema. It drops the IP address after the request.
-4. Counters are stored, such as `{ day, hour, event, props, count }`. Approximate daily uniques are optional: they keep only that day's salted hashes, and the salt lives only in the server's memory and is forgotten at the end of the UTC day.
+4. Counters are stored, such as `{ day, hour, event, props, count }`. Approximate daily uniques are optional: they keep only that day's salted hashes. By default the salt lives only in the server's memory and is forgotten at the end of the UTC day; several instances can share it through the storage instead, with [a trade-off](packages/server/README.md#salt-in-storage).
 
 Each package README covers its privacy model in detail, and [`protocol`](protocol) holds the wire format as a JSON Schema with shared fixtures.
 

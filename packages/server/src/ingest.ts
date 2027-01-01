@@ -3,7 +3,7 @@ import { hmacHex, randomHex } from './crypto.js';
 import { compiledEvents, type EventDefinitions, normalizeProps } from './events.js';
 import { addressPrefix, type ClientIpOptions, clientIpReader } from './ip.js';
 import { hourToEpoch, MAX_BODY_BYTES, parseEnvelope, parseEvent, utcDay } from './protocol.js';
-import { memorySalt } from './salt.js';
+import { memorySalt, storageSalt } from './salt.js';
 import type {
   AppCheckVerifier,
   Day,
@@ -29,6 +29,15 @@ export interface DailyUniquesOptions {
    * are still written together (see the README on database logs).
    */
   perEvent?: boolean;
+  /**
+   * Where the day's random salt is kept. Default `'memory'`: only in this
+   * process and never written, so each instance, and each restart, counts a
+   * visitor again. `'storage'`: in the storage, shared by all instances, so a
+   * visitor counts once a day; needs a storage with `dailySalt`. The salt then
+   * sits next to the hashes it can reverse, and can outlive its day in
+   * replication logs and backups: see "Salt in storage" in the README.
+   */
+  salt?: 'memory' | 'storage';
 }
 
 export interface IngestOptions extends ClientIpOptions {
@@ -123,6 +132,26 @@ type CountUniques = (
   events: Set<string>,
 ) => Promise<void>;
 
+/** The day's salt, from process memory or shared through the storage. */
+function saltSource(
+  storage: StorageAdapter,
+  saltIn: 'memory' | 'storage',
+  now: () => number,
+): (day: Day) => string | undefined | Promise<string | undefined> {
+  if (saltIn === 'memory') return memorySalt(now);
+  // A typo must not fall back to another trade-off than the one asked for.
+  if (saltIn !== 'storage') {
+    throw new TypeError("createIngestHandler: dailyUniques.salt must be 'memory' or 'storage'");
+  }
+  const { dailySalt } = storage;
+  if (!dailySalt) {
+    throw new TypeError(
+      "createIngestHandler: dailyUniques.salt 'storage' needs a storage adapter with dailySalt (for MongoDB, set collections.salts)",
+    );
+  }
+  return storageSalt((day, candidate) => dailySalt.call(storage, day, candidate), now);
+}
+
 function uniqueCounter(
   storage: StorageAdapter,
   option: true | DailyUniquesOptions,
@@ -135,13 +164,12 @@ function uniqueCounter(
       'createIngestHandler: dailyUniques needs a storage adapter with recordUniques and purgeUniquesBefore (for MongoDB, set collections.uniques)',
     );
   }
-  const perEvent = option !== true && !!option.perEvent;
-  // In process memory only: see memorySalt.
-  const saltOf = memorySalt(() => now().getTime());
+  const { perEvent = false, salt: saltIn = 'memory' } = option === true ? {} : option;
+  const saltOf = saltSource(storage, saltIn, () => now().getTime());
   let purgedThrough: Day | undefined;
 
   return async (address, userAgent, today, events) => {
-    const salt = saltOf(today);
+    const salt = await saltOf(today);
     // The request's day ended, e.g. while it waited on storage: there is no
     // salt for it, so the visitor isn't counted. That is expected, not an error.
     if (salt === undefined) return;
@@ -178,8 +206,9 @@ function uniqueCounter(
  * Checks run in this order: method, size, App Check token, rate limit, then
  * the envelope and each event's schema. The client IP lives only in memory for
  * the request; the only things written are counters (and, when daily uniques
- * are on, that day's salted hashes). The database's oplog and backups also
- * keep when each write happened: see the README.
+ * are on, that day's salted hashes, and its salt with `salt: 'storage'`). The
+ * database's oplog and backups also keep when each write happened: see the
+ * README.
  */
 export function createIngestHandler(options: IngestOptions): IngestHandler {
   const { storage } = options;
