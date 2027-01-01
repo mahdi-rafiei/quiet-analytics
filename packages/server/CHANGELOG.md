@@ -4,7 +4,7 @@ All notable changes to the `quiet-analytics` npm package. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the package uses
 [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2027-01-01
 
 ### Added
 
@@ -29,4 +29,5 @@ All notable changes to the `quiet-analytics` npm package. The format follows
 - `suppressSmallCells`: hides counts below a threshold per day, in one folded row per day, or folds the whole day when the hidden rows' sum would be small or would give them back.
 - `where` on `counts`: only counters whose props equal one of the listed values, in the memory and MongoDB readers alike.
 
+[0.2.0]: https://github.com/mahdi-rafiei/quiet-analytics/releases/tag/quiet-analytics-v0.2.0
 [0.1.0]: https://github.com/mahdi-rafiei/quiet-analytics/releases/tag/quiet-analytics-v0.1.0

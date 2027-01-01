@@ -1,6 +1,6 @@
 {
   "name": "quiet-analytics",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Privacy-first analytics ingest designed to avoid personal data: aggregate counters, no device or user IDs, no stored IPs.",
   "license": "MIT",
   "type": "module",
