@@ -31,13 +31,21 @@ export interface UniqueRecord {
   hash: string;
 }
 
-/** Where counters (and, when daily uniques are on, the day's hashes) go. */
+/** Where counters (and, when daily uniques are on, the day's hashes and an optional shared salt) go. */
 export interface StorageAdapter {
   increment(counters: CounterIncrement[]): Promise<void>;
   /** Stores the records and returns only the ones that were not there yet. */
   recordUniques?(records: UniqueRecord[]): Promise<UniqueRecord[]>;
-  /** Deletes every unique record of a day before `day`. */
+  /** Deletes every unique record, and every daily salt, of a day before `day`. */
   purgeUniquesBefore?(day: Day): Promise<void>;
+  /**
+   * Returns the salt stored for `day`, first storing `candidate` if there is
+   * none. Must be atomic: parallel calls from any number of instances all get
+   * the same salt, or one visitor counts more than once. The salt must be
+   * deleted when `day` ends, since it can reverse that day's hashes. Only
+   * needed for `dailyUniques: { salt: 'storage' }`.
+   */
+  dailySalt?(day: Day, candidate: string): Promise<string>;
 }
 
 /** Returns `true` when the request may go on. */

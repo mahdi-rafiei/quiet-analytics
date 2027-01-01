@@ -3,7 +3,9 @@ import { CounterBatch, UNIQUE_EVENT } from '../src/counters.js';
 import type { AnalyticsReader, StorageAdapter } from '../src/index.js';
 
 export interface Subject {
-  storage: Required<Pick<StorageAdapter, 'increment' | 'recordUniques' | 'purgeUniquesBefore'>>;
+  storage: Required<
+    Pick<StorageAdapter, 'increment' | 'recordUniques' | 'purgeUniquesBefore' | 'dailySalt'>
+  >;
   reader: AnalyticsReader;
 }
 
@@ -226,6 +228,28 @@ export function storageConformance(name: string, make: () => Promise<Subject>) {
       await storage.purgeUniquesBefore('2026-11-30');
       expect(await storage.recordUniques([a, c])).toEqual([a, c]);
       expect(await storage.recordUniques([])).toEqual([]);
+    });
+
+    // Days in the future: MongoDB's TTL monitor may delete a past day's salt mid-test.
+    it('keeps the first salt of each day', async () => {
+      expect(await storage.dailySalt('2999-11-29', 'a'.repeat(64))).toBe('a'.repeat(64));
+      expect(await storage.dailySalt('2999-11-29', 'b'.repeat(64))).toBe('a'.repeat(64));
+      expect(await storage.dailySalt('2999-11-30', 'c'.repeat(64))).toBe('c'.repeat(64));
+    });
+
+    it('gives parallel callers the same salt', async () => {
+      const candidates = Array.from({ length: 20 }, (_, i) => String(i).padStart(64, '0'));
+      const salts = await Promise.all(candidates.map((c) => storage.dailySalt('2999-11-29', c)));
+      expect(new Set(salts).size).toBe(1);
+      expect(candidates).toContain(salts[0]);
+    });
+
+    it('purges the salts of earlier days with their uniques', async () => {
+      await storage.dailySalt('2999-11-29', 'a'.repeat(64));
+      await storage.dailySalt('2999-11-30', 'b'.repeat(64));
+      await storage.purgeUniquesBefore('2999-11-30');
+      expect(await storage.dailySalt('2999-11-30', 'c'.repeat(64))).toBe('b'.repeat(64));
+      expect(await storage.dailySalt('2999-11-29', 'd'.repeat(64))).toBe('d'.repeat(64));
     });
   });
 }

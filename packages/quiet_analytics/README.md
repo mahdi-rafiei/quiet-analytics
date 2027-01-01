@@ -117,8 +117,9 @@ browser's own, which the package can't change. The server never stores the
 network address or that header. It rate-limits by a keyed hash of the address
 (IPv6 cut to its /64 prefix) and the day. If daily uniques are turned on, it
 also keeps, for the current day only, salted hashes of the address and the
-header. The salt lives only in the server's memory and is forgotten at the end
-of the UTC day, and old hashes are purged.
+header. By default the salt lives only in the server's memory and is forgotten
+at the end of the UTC day; a server can also be set to keep it in its database
+for that day. Old hashes are purged.
 
 ## License
 

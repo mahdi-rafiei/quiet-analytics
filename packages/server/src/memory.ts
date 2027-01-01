@@ -12,6 +12,7 @@ import type {
 export interface MemoryStorage extends StorageAdapter, AnalyticsReader {
   recordUniques(records: UniqueRecord[]): Promise<UniqueRecord[]>;
   purgeUniquesBefore(day: string): Promise<void>;
+  dailySalt(day: string, candidate: string): Promise<string>;
   /** Stored counters, for tests. */
   readonly counters: ReadonlyMap<string, Readonly<CounterIncrement>>;
   /** Stored unique hashes (`day:scope:hash`), for tests. */
@@ -22,6 +23,7 @@ export interface MemoryStorage extends StorageAdapter, AnalyticsReader {
 export function createMemoryStorage(): MemoryStorage {
   const counters = new Map<string, CounterIncrement>();
   const uniques = new Map<string, UniqueRecord>();
+  const salts = new Map<string, string>();
 
   function inRange(c: CounterIncrement, from: string, to: string) {
     return c.day >= from && c.day <= to;
@@ -59,6 +61,13 @@ export function createMemoryStorage(): MemoryStorage {
 
     async purgeUniquesBefore(day) {
       for (const [id, r] of uniques) if (r.day < day) uniques.delete(id);
+      for (const saltDay of salts.keys()) if (saltDay < day) salts.delete(saltDay);
+    },
+
+    async dailySalt(day, candidate) {
+      const salt = salts.get(day) ?? candidate;
+      salts.set(day, salt);
+      return salt;
     },
 
     async counts(query) {
