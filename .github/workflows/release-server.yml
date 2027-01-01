@@ -3,16 +3,28 @@ name: Release server
 # Publishes packages/server to npm with trusted publishing (OIDC); no token.
 # Only the `publish` job can mint the OIDC token, and it installs nothing:
 # it publishes the tarball that the unprivileged `build` job packed and tested.
+#
+# - Tag `quiet-analytics-v1.2.3` on master: publishes 1.2.3 (dist-tag `latest`).
+# - Push to staging: publishes 1.2.3-staging.<run number> (dist-tag `staging`).
+#   The version is set in the build only, never committed.
+# Both get a GitHub release. npm's trusted publisher is bound to this file and to
+# the `release` environment, so staging must stay in this workflow.
 on:
   push:
     tags: ['quiet-analytics-v*']
+    branches: [staging]
+    # Not evaluated for tags.
+    paths:
+      - 'packages/server/**'
+      - '.github/workflows/release-server.yml'
 
 permissions:
   contents: read
 
 concurrency:
   group: release-server-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer staging push replaces the active run, which usually waits for approval.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/staging' }}
 
 jobs:
   check:
@@ -21,6 +33,8 @@ jobs:
     outputs:
       publish: ${{ steps.version.outputs.publish }}
       dist_tag: ${{ steps.version.outputs.dist_tag }}
+      version: ${{ steps.version.outputs.version }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
     defaults:
       run:
         working-directory: packages/server
@@ -31,20 +45,34 @@ jobs:
           persist-credentials: false
       - id: version
         run: |
-          version="${GITHUB_REF_NAME#quiet-analytics-v}"
           actual="$(node -p "require('./package.json').version")"
-          if [ "$version" != "$actual" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $actual"
-            exit 1
+          if [ "$GITHUB_REF_TYPE" = branch ]; then
+            # The run number keeps staging versions in order; a re-run keeps its version.
+            version="$actual-staging.$GITHUB_RUN_NUMBER"
+            dist_tag=staging
+            # Outside the `quiet-analytics-v*` pattern of the release tags.
+            release_tag="staging/quiet-analytics-v$version"
+          else
+            version="${GITHUB_REF_NAME#quiet-analytics-v}"
+            release_tag="$GITHUB_REF_NAME"
+            if [ "$version" != "$actual" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $actual"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+              echo "::error::Tag $GITHUB_REF_NAME does not point at a commit on master"
+              exit 1
+            fi
+            case "$version" in
+              *-*) dist_tag=next ;;
+              *) dist_tag=latest ;;
+            esac
           fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
-            echo "::error::Tag $GITHUB_REF_NAME does not point at a commit on master"
-            exit 1
-          fi
-          case "$version" in
-            *-*) echo "dist_tag=next" >> "$GITHUB_OUTPUT" ;;
-            *) echo "dist_tag=latest" >> "$GITHUB_OUTPUT" ;;
-          esac
+          {
+            echo "version=$version"
+            echo "dist_tag=$dist_tag"
+            echo "release_tag=$release_tag"
+          } >> "$GITHUB_OUTPUT"
           # Already on npm (e.g. published by hand, or a re-run): succeed without publishing.
           if published="$(npm view "quiet-analytics@$version" version 2>"$RUNNER_TEMP/npm-view.log")"; then
             :
@@ -83,6 +111,10 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - if: github.ref_type == 'branch'
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version
       - run: mkdir -p "$RUNNER_TEMP/package" && npm pack --pack-destination "$RUNNER_TEMP/package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -112,3 +144,52 @@ jobs:
       - env:
           DIST_TAG: ${{ needs.check.outputs.dist_tag }}
         run: npm publish "$RUNNER_TEMP"/package/*.tgz --tag "$DIST_TAG"
+
+  github-release:
+    name: Create GitHub release
+    needs: [check, build, publish]
+    # Also runs when the version was already on npm and the publish was skipped.
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      (needs.publish.result == 'success' || needs.check.outputs.publish == 'false')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release, and the tag of a staging version
+    defaults:
+      run:
+        working-directory: packages/server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          DIST_TAG: ${{ needs.check.outputs.dist_tag }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            echo "::notice::Release $RELEASE_TAG already exists."
+            exit 0
+          fi
+          # Prints one section of the changelog, without its heading.
+          section() {
+            awk -v heading="## [$1]" '
+              index($0, heading) == 1 { on = 1; next }
+              /^## / || /^\[[^]]+\]: / { on = 0 }
+              on' CHANGELOG.md
+          }
+          notes="$RUNNER_TEMP/notes.md"
+          if [ "$DIST_TAG" = staging ]; then
+            changes="$(section Unreleased)"
+            [ -n "$changes" ] || changes="$(section "${VERSION%-staging.*}")"
+          else
+            changes="$(section "$VERSION")"
+          fi
+          {
+            printf '```sh\nnpm install quiet-analytics@%s\n```\n' "$VERSION"
+            printf '%s\n' "$changes"
+          } > "$notes"
+          args=(--title "quiet-analytics $VERSION" --notes-file "$notes" --target "$GITHUB_SHA")
+          [ "$DIST_TAG" = latest ] || args+=(--prerelease)
+          gh release create "$RELEASE_TAG" "${args[@]}"
